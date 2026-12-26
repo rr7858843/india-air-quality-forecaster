@@ -1,46 +1,73 @@
-from flask import Flask, jsonify
+"""Flask API serving next-day AQI predictions from the baseline linear model."""
+
+from __future__ import annotations
+
+import os
 from pathlib import Path
-import csv
-import json
 
-app = Flask(__name__)
+from flask import Flask, jsonify
 
-base_dir = Path(__file__).resolve().parent.parent
+try:
+    from .common import (
+        AQI_DATA_FILE,
+        BASIC_MODEL_FILE,
+        get_latest_city_record,
+        load_aqi_rows,
+        load_basic_model,
+        predict_linear_aqi,
+    )
+except ImportError:
+    from common import (
+        AQI_DATA_FILE,
+        BASIC_MODEL_FILE,
+        get_latest_city_record,
+        load_aqi_rows,
+        load_basic_model,
+        predict_linear_aqi,
+    )
 
-@app.route("/")
-def home():
-    return "India Air Quality Forecaster is running!"
 
-@app.route("/predict/<city>")
-def predict(city):
-    with open(base_dir / "models" / "basic_model.json") as f:
-        model = json.load(f)
+def create_app(
+    model_file: Path = BASIC_MODEL_FILE,
+    data_file: Path = AQI_DATA_FILE,
+) -> Flask:
+    """Create and configure the Flask application."""
+    flask_app = Flask(__name__)
 
-    with open(base_dir / "data" / "aqi_data.csv",
-              newline="", encoding="utf-8-sig") as f:
-        rows = list(csv.DictReader(f))
+    @flask_app.route("/")
+    def home():
+        return "India Air Quality Forecaster is running!"
 
-    records = [
-        r for r in rows
-        if r["city"].strip().lower() == city.lower()
-        and r["aqi"].strip()
-    ]
+    @flask_app.route("/predict/<city>")
+    def predict(city: str):
+        try:
+            model = load_basic_model(model_file)
+            rows = load_aqi_rows(data_file)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            flask_app.logger.error("Failed to load model or dataset: %s", exc)
+            return jsonify({"error": "Prediction service unavailable"}), 500
 
-    if not records:
-        return jsonify({"error": "City not found"}), 404
+        latest = get_latest_city_record(rows, city)
+        if latest is None:
+            return jsonify({"error": "City not found"}), 404
 
-    records.sort(key=lambda r: r["date"])
-    latest = records[-1]
-    last_aqi = float(latest["aqi"])
+        city_name, latest_date, last_aqi = latest
+        prediction = predict_linear_aqi(model, last_aqi)
 
-    prediction = model["slope"] * last_aqi + model["intercept"]
+        return jsonify(
+            {
+                "city": city_name,
+                "latest_date": latest_date,
+                "latest_aqi": round(last_aqi, 2),
+                "next_day_estimated_aqi": round(prediction, 2),
+            }
+        )
 
-    return jsonify({
-        "city": latest["city"],
-        "latest_date": latest["date"],
-        "latest_aqi": round(last_aqi, 2),
-        "next_day_estimated_aqi": round(max(0, prediction), 2)
-    })
+    return flask_app
+
+
+app = create_app()
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    debug_enabled = os.getenv("FLASK_DEBUG", "false").lower() == "true"
+    app.run(debug=debug_enabled)
